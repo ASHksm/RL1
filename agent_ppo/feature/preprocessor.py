@@ -11,6 +11,7 @@ Feature preprocessor and reward design for Gorge Chase PPO.
 """
 
 import numpy as np
+from agent_ppo.feature.path_planner import GoalOrientedPlanner
 
 # Map size / 地图尺寸（128×128）
 MAP_SIZE = 128.0
@@ -52,6 +53,7 @@ def _dist_point_to_segment(px, pz, x1, z1, x2, z2):
 class Preprocessor:
     def __init__(self):
         self.reset()
+        self.path_planner = GoalOrientedPlanner()
 
     def reset(self):
         self.step_no = 0
@@ -62,6 +64,11 @@ class Preprocessor:
         self.last_flash_pos = None
         self.last_dist_to_nearest_monster = 1.0
         self.last_buff_remaining = 0.0
+        self.last_dist_to_obstacle = 0.0
+        self.last_action = -1
+        self.second_last_action = -1
+        self.visited_positions = set()
+        self.path_planner.reset()
 
     def feature_process(self, env_obs, last_action):
         """Process env_obs into feature vector, legal_action mask, and reward.
@@ -144,6 +151,11 @@ class Preprocessor:
         if sum(legal_action) == 0:
             legal_action = [1] * 9
 
+        # Path planning features / 路径规划特征
+        path_planning_feat = self._compute_path_planning_features(
+            hero_pos, map_info, legal_action, chests, buffs, monsters
+        )
+
         # Progress features (2D) / 进度特征
         step_norm = _norm(self.step_no, self.max_step)
         survival_ratio = step_norm
@@ -158,6 +170,7 @@ class Preprocessor:
                 map_feat,
                 np.array(legal_action, dtype=np.float32),
                 progress_feat,
+                path_planning_feat,
             ]
         )
 
@@ -170,17 +183,25 @@ class Preprocessor:
         survive_reward = 0.01
         dist_shaping = 0.1 * (cur_min_dist_norm - self.last_min_monster_dist_norm)
 
+        # Step penalty / 步数惩罚
+        step_penalty = -0.01
+
         # Chest reward / 宝箱奖励
         current_chests = env_info.get("chest_collected", 0)
         new_chests = max(0, current_chests - self.collected_chests)
         chest_reward = 0.0
+        goal_reward = 0.0
         if new_chests > 0:
-            base_reward = 0.5  # 基础奖励/个
-            incremental_reward = 0.1  # 递增系数
+            base_reward = 0.5
+            incremental_reward = 0.1
             chest_reward = base_reward * new_chests
-            # 递增奖励（累加）
             for i in range(1, new_chests + 1):
                 chest_reward += incremental_reward * (self.collected_chests - i + 1)
+
+            # Check if goal reached (all chests collected) / 检查是否到达目标（收集所有宝箱）
+            if current_chests >= 10:
+                goal_reward = 1.0
+
         self.collected_chests = current_chests
 
         # Flash reward / 闪现奖励
@@ -265,21 +286,181 @@ class Preprocessor:
         # Speed buff reward / 加速增益奖励
         buff_reward = 0.0
         current_buff = hero["buff_remaining_time"]
-        # 检测是否拾取了新的buff
         newly_picked_buff = current_buff > self.last_buff_remaining and self.last_buff_remaining == 0.0 and current_buff > 0
-        # 检测是否在buff持续期间且成功远离怪物
         using_buff_effectively = current_buff > 0 and last_action < 8 and cur_min_dist_norm > self.last_min_monster_dist_norm
 
         if newly_picked_buff:
-            # 拾取新buff的奖励
             buff_reward = 0.5
         elif using_buff_effectively:
-            # 在buff期间有效利用：给予额外奖励
             buff_reward = 0.2
 
-        # 更新buff状态
         self.last_buff_remaining = current_buff
 
-        reward = [survive_reward + dist_shaping + chest_reward + flash_reward + buff_reward]
+        # Obstacle avoidance reward / 避障奖励
+        obstacle_reward = 0.0
+        dead_end_penalty = 0.0
+        diagonal_collision_penalty = 0.0
+        if last_action != 8 and map_info is not None and len(map_info) > 0:
+            hero_x, hero_z = hero_pos["x"], hero_pos["z"]
+            center = len(map_info) // 2
+            grid_x = int(hero_x)
+            grid_z = int(hero_z)
+
+            if 0 <= grid_x < len(map_info[0]) and 0 <= grid_z < len(map_info):
+                min_dist_to_obstacle = float('inf')
+                for dr in range(-3, 4):
+                    for dc in range(-3, 4):
+                        nr, nc = grid_z + dr, grid_x + dc
+                        if 0 <= nr < len(map_info) and 0 <= nc < len(map_info[0]):
+                            if map_info[nr][nc] != 0:
+                                dist = np.sqrt(dr * dr + dc * dc)
+                                min_dist_to_obstacle = min(min_dist_to_obstacle, dist)
+
+                if min_dist_to_obstacle < float('inf'):
+                    cur_dist_to_obstacle = min_dist_to_obstacle
+                    if self.last_dist_to_obstacle > 0:
+                        dist_change = self.last_dist_to_obstacle - cur_dist_to_obstacle
+                        if dist_change > 0:
+                            obstacle_reward = 0.05
+                        elif dist_change < 0:
+                            if cur_dist_to_obstacle <= 1.0:
+                                obstacle_reward = -0.3
+                            else:
+                                obstacle_reward = -0.1
+                    self.last_dist_to_obstacle = cur_dist_to_obstacle
+                else:
+                    self.last_dist_to_obstacle = 3.0
+
+                # Check dead end / 检测死胡同
+                valid_count = 0
+                directions = [
+                    (0, -1), (0, 1), (-1, 0), (1, 0),
+                    (-1, -1), (-1, 1), (1, -1), (1, 1),
+                ]
+                for i, (dx, dz) in enumerate(directions):
+                    if i < len(legal_action) and legal_action[i] == 1:
+                        nx, nz = grid_x + dx, grid_z + dz
+                        if 0 <= nx < len(map_info[0]) and 0 <= nz < len(map_info):
+                            if map_info[nz][nx] == 0:
+                                valid_count += 1
+
+                if valid_count == 1:
+                    dead_end_penalty = -0.2
+
+                # Check diagonal collision / 检查斜向移动碰撞
+                if 4 <= last_action <= 7:
+                    # 斜向移动方向
+                    diagonal_directions = [
+                        (-1, -1),  # 左上
+                        (-1, 1),   # 左下
+                        (1, -1),   # 右上
+                        (1, 1),    # 右下
+                    ]
+                    dx, dz = diagonal_directions[last_action - 4]
+                    
+                    # 检查相邻的正交方向
+                    orthogonal_directions = [
+                        [(0, -1), (-1, 0)],  # 左上的正交方向
+                        [(0, 1), (-1, 0)],   # 左下的正交方向
+                        [(0, -1), (1, 0)],   # 右上的正交方向
+                        [(0, 1), (1, 0)],    # 右下的正交方向
+                    ]
+                    
+                    # 检查两个相邻的正交格子是否都可通行
+                    ortho1_dx, ortho1_dz = orthogonal_directions[last_action - 4][0]
+                    ortho2_dx, ortho2_dz = orthogonal_directions[last_action - 4][1]
+                    
+                    ortho1_x, ortho1_z = grid_x + ortho1_dx, grid_z + ortho1_dz
+                    ortho2_x, ortho2_z = grid_x + ortho2_dx, grid_z + ortho2_dz
+                    
+                    # 检查正交格子是否有障碍物
+                    ortho1_blocked = False
+                    if 0 <= ortho1_x < len(map_info[0]) and 0 <= ortho1_z < len(map_info):
+                        if map_info[ortho1_z][ortho1_x] != 0:
+                            ortho1_blocked = True
+                    
+                    ortho2_blocked = False
+                    if 0 <= ortho2_x < len(map_info[0]) and 0 <= ortho2_z < len(map_info):
+                        if map_info[ortho2_z][ortho2_x] != 0:
+                            ortho2_blocked = True
+                    
+                    # 如果两个正交方向都被阻挡，会导致斜向移动卡住
+                    if ortho1_blocked and ortho2_blocked:
+                        diagonal_collision_penalty = -0.2
+
+                # Exploration reward / 探索新区域奖励
+                exploration_reward = 0.0
+                # 使用网格坐标作为位置标识
+                current_pos = (grid_x, grid_z)
+                if current_pos not in self.visited_positions:
+                    # 新位置奖励
+                    exploration_reward = 0.1
+                    # 添加到已访问集合
+                    self.visited_positions.add(current_pos)
+
+        # Smoothness penalty / 平滑性惩罚（减少锯齿路径）
+        smoothness_penalty = 0.0
+        if last_action != 8 and self.last_action != -1 and self.second_last_action != -1:
+            # 计算方向变化角度
+            directions = [
+                (0, -1), (0, 1), (-1, 0), (1, 0),
+                (-1, -1), (-1, 1), (1, -1), (1, 1),
+            ]
+            
+            def get_direction_vector(action):
+                if 0 <= action < 8:
+                    return directions[action]
+                return (0, 0)
+            
+            # 获取连续三个动作的方向向量
+            dir1 = get_direction_vector(self.second_last_action)
+            dir2 = get_direction_vector(self.last_action)
+            dir3 = get_direction_vector(last_action)
+            
+            # 计算向量点积，衡量方向变化
+            def dot_product(v1, v2):
+                return v1[0] * v2[0] + v1[1] * v2[1]
+            
+            def norm(v):
+                return (v[0]**2 + v[1]**2)**0.5
+            
+            # 计算方向变化
+            if dir2 != (0, 0) and dir3 != (0, 0):
+                dot = dot_product(dir2, dir3)
+                norm2 = norm(dir2)
+                norm3 = norm(dir3)
+                if norm2 > 0 and norm3 > 0:
+                    cos_angle = dot / (norm2 * norm3)
+                    # 角度变化越大，惩罚越重
+                    if cos_angle < 0.707:  # 大于45度的转向
+                        smoothness_penalty = -0.05
+
+        # 保存动作历史
+        self.second_last_action = self.last_action
+        self.last_action = last_action
+
+        # Calculate total reward / 计算总奖励
+        total_reward = survive_reward + dist_shaping + chest_reward + flash_reward + buff_reward + obstacle_reward + goal_reward + step_penalty + dead_end_penalty + smoothness_penalty + diagonal_collision_penalty + exploration_reward
+        
+        # Reward clipping / 奖励裁剪到合理范围
+        total_reward = np.clip(total_reward, -1.0, 2.0)
+
+        reward = [total_reward]
 
         return feature, legal_action, reward
+
+    def _compute_path_planning_features(self, hero_pos, map_info, legal_action, chests, buffs, monsters):
+        """Compute path planning features.
+        
+        计算路径规划特征。
+        """
+        path_planning_feat = np.zeros(8, dtype=np.float32)
+        
+        # Use path planner to get optimal direction
+        optimal_direction = self.path_planner.plan(hero_pos, map_info, chests, buffs, monsters)
+        
+        if optimal_direction >= 0 and optimal_direction < 8:
+            # One-hot encoding of optimal direction
+            path_planning_feat[optimal_direction] = 1.0
+        
+        return path_planning_feat

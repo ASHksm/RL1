@@ -13,7 +13,7 @@ Configuration for Gorge Chase PPO.
 
 class Config:
 
-    # Feature dimensions / 特征维度（共457维）
+    # Feature dimensions / 特征维度（共473维）
     FEATURES = [
         4,
         5,
@@ -21,6 +21,7 @@ class Config:
         441,
         8,
         2,
+        8,
     ]
     FEATURE_SPLIT_SHAPE = FEATURES
     FEATURE_LEN = sum(FEATURE_SPLIT_SHAPE)
